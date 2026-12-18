@@ -1,0 +1,35 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+mkdir -p build
+log="$PWD/build/verify.log"
+stage="Go tests"
+exec 3>&1 4>&2 >"$log" 2>&1
+trap 'echo "Failed $stage. Log: $log" >&4; tail -10 "$log" >&4' ERR
+go test -mod=readonly -tags ts_omit_logtail ./...
+args=()
+for sdk in iphoneos iphonesimulator macosx; do
+    stage="$sdk archive"
+    platform=ios
+    case "$sdk" in
+      iphoneos) flags="-miphoneos-version-min=18.0";;
+      iphonesimulator) flags="-target arm64-apple-ios18.0-simulator";;
+      macosx) platform=darwin; flags="-mmacosx-version-min=15.0";;
+    esac
+    out="$PWD/build/$sdk"
+    mkdir -p "$out"
+    export CC="$(xcrun --sdk "$sdk" --find clang)"
+    export CGO_CFLAGS="-isysroot $(xcrun --sdk "$sdk" --show-sdk-path) $flags"
+    export CGO_LDFLAGS="$CGO_CFLAGS"
+    CGO_ENABLED=1 GOOS=$platform GOARCH=arm64 go build -mod=readonly -tags ts_omit_logtail -buildmode=c-archive -trimpath -buildvcs=false -ldflags="-s -w" -o "$out/libCTailnet.a" ./cmd/bridge
+    args+=(-library "$out/libCTailnet.a" -headers "$PWD/include")
+done
+unset CC CGO_CFLAGS CGO_LDFLAGS
+stage=XCFramework
+rm -rf build/CTailnet.xcframework
+xcodebuild -create-xcframework "${args[@]}" -output build/CTailnet.xcframework
+ditto -c -k --keepParent build/CTailnet.xcframework build/CTailnet.xcframework.zip
+swift package compute-checksum build/CTailnet.xcframework.zip >build/checksum
+stage="Swift tests"
+SWIFT_TAILNET_LOCAL=1 swift test
+echo ok >&3
